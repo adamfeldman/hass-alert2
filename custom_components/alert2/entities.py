@@ -1208,6 +1208,10 @@ class AlertBase(AlertCommon, RestoreEntity):
             'custom_ui_more_info' : 'more-info-alert2',
             "custom_ui_state_card": 'state-card-alert2',
             'last_notified_time': self.last_notified_time,
+            # Restored in async_added_to_hass and used by notify_timer_cb to schedule the next
+            # reminder. Without exporting it, every restart/reload restores None and the next
+            # ReminderToAck/ReminderOn is due immediately - one push per un-acked alert.
+            'last_tried_notify_time': self.last_tried_notify_time,
             'last_fired_time': self.last_fired_time,
             'last_fired_message': self.last_fired_message,
             'last_ack_time': self.last_ack_time,
