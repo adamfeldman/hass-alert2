@@ -41,7 +41,7 @@ import homeassistant.helpers.restore_state as rs
 import homeassistant.helpers.entity_registry as er
 import homeassistant.helpers.restore_state as restore_state
 import homeassistant.helpers.entity_platform as ep
-from homeassistant.util.dt import utcnow
+from homeassistant.util.dt import utcnow, parse_datetime
 from homeassistant.util.yaml import parse_yaml
 import homeassistant.components.persistent_notification as pn
 from homeassistant.components.notify import NotifyEntity, NotifyEntityFeature
@@ -3574,6 +3574,92 @@ async def test_restore_on(hass, service_calls, hass_storage):
     await hass.async_block_till_done()
     await asyncio.sleep(0.3)
     service_calls.popNotifyEmpty('persistent_notification', 'test_t1: .*fired 7x')
+
+async def test_export_last_tried_notify_time(hass, service_calls):
+    # last_tried_notify_time is what notify_timer_cb schedules the next reminder from, and
+    # async_added_to_hass restores it from the saved attributes - so it must be EXPORTED, or
+    # every restart/reload restores None and the next reminder is due immediately.
+    hass.states.async_set("sensor.b1", "off")
+    cfg = { 'alert2' : { 'alerts' : [
+        { 'domain': 'test', 'name': 't1', 'condition': 'sensor.b1', 'reminder_frequency_mins': [60] },
+    ] } }
+    assert await async_setup_component(hass, DOMAIN, cfg)
+    await hass.async_start()
+    await hass.async_block_till_done()
+    attrs = hass.states.get('alert2.test_t1').attributes
+    assert 'last_tried_notify_time' in attrs
+    assert attrs['last_tried_notify_time'] is None
+    await setAndWait(hass, 'sensor.b1', 'on')
+    service_calls.popNotifyEmpty('persistent_notification', r'test_t1: turned on')
+    attrs = hass.states.get('alert2.test_t1').attributes
+    assert attrs['last_tried_notify_time'] is not None
+    assert attrs['last_tried_notify_time'] == attrs['last_notified_time']
+    # And it survives the round trip through the restore store as a parseable datetime
+    with patch(
+        "homeassistant.helpers.restore_state.Store.async_save"
+    ) as mock_write_data:
+        await restore_state.RestoreStateData.async_save_persistent_states(hass)
+        await hass.async_block_till_done()
+    assert mock_write_data.called
+    slist = mock_write_data.mock_calls[0].args[0]
+    found = False
+    for astate in slist:
+        pstate = orjson.loads(orjson.dumps(astate['state']))
+        if pstate["entity_id"] == 'alert2.test_t1':
+            found = True
+            saved = pstate['attributes']['last_tried_notify_time']
+            assert saved == pstate['attributes']['last_notified_time']
+            assert parse_datetime(saved) is not None
+    assert found
+
+async def test_restore_reminder_not_immediate(hass, service_calls, hass_storage):
+    # An alert that was ON and last notified/tried 1 s before HA restarted, with a reminder
+    # every 0.05 min (3 s): the next reminder is due ~3 s after restore, NOT immediately.
+    # This is the shape a store written by test_export_last_tried_notify_time's version has.
+    now = rawdt.datetime.now(rawdt.timezone.utc)
+    def secsAgoStr(anum):
+        return str(now - rawdt.timedelta(seconds=anum))
+    hass_storage['core.restore_state'] = { 'version': 1, 'minor_version': 1, 'key': 'core.restore_state',
+        'data': [
+            {
+                "state": {"entity_id":"alert2.test_t1","state":"on",
+                          "attributes":{"icon":"mdi:alert","custom_ui_more_info":"more-info-alert2",
+                                        "custom_ui_state_card":"state-card-alert2",
+                                        "last_notified_time":secsAgoStr(1),
+                                        "last_tried_notify_time":secsAgoStr(1),
+                                        "last_fired_time":secsAgoStr(1),
+                                        "last_fired_message":"",
+                                        "last_ack_time":None,
+                                        "fires_since_last_notify":0,
+                                        "notified_max_on":0,
+                                        "notification_control":"enabled",
+                                        "last_on_time":secsAgoStr(1),
+                                        "last_off_time":None,
+                                        "reminders_since_fire":0,"cond_true_time":secsAgoStr(1),
+                                        "device_class":"problem","friendly_name":"test_t1"},
+                          "last_changed":secsAgoStr(1),
+                          "last_reported":secsAgoStr(1),
+                          "last_updated":secsAgoStr(1),
+                          "context":{"id":"01JJVFG73JJNRX1A4B2E92D98G","parent_id":None,"user_id":None}},
+                "extra_data": None,
+                "last_seen": secsAgoStr(1)
+            },
+        ] }
+    hass.states.async_set("sensor.b1", "on")  # condition still true after the restart
+    cfg = { 'alert2' : { 'alerts' : [
+        { 'domain': 'test', 'name': 't1', 'condition': 'sensor.b1', 'reminder_frequency_mins': [0.05] },
+    ] } }
+    await rs.async_load(hass)
+    assert await async_setup_component(hass, DOMAIN, cfg)
+    await hass.async_start()
+    await hass.async_block_till_done()
+    assert hass.states.get('alert2.test_t1').state == 'on'
+    # Restored on, condition still on: no "turned on", and - the point - no reminder yet.
+    await asyncio.sleep(1.0)
+    assert service_calls.isEmpty()
+    # The reminder arrives once the restored last_tried_notify_time is 3 s (+1) old.
+    await asyncio.sleep(3.5)
+    service_calls.popNotifyEmpty('persistent_notification', r'test_t1.*on for')
 
 async def test_onoff_cond(hass, service_calls, caplog):
     cfg = { 'alert2' : {  'alerts' : [
