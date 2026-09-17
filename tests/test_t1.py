@@ -5333,3 +5333,73 @@ async def test_update(hass, service_calls, monkeypatch):
     await asyncio.sleep(1.1)
     assert hass.states.get('sensor.st1').state == "['alert2.alert2_error', 'alert2.alert2_warning', 'alert2.alert2_global_exception', 'alert2.d_t2', 'alert2.d_foo']"
     assert hass.states.get('sensor.st2').state == "[]"
+
+async def test_generator_refire_after_removal(hass, service_calls):
+    # A generated condition alert whose id LEAVES the list is destroyed, not turned off. Before
+    # the fix its stored state stayed 'on' (last_off_time None), so re-creating the same id
+    # restored it already-on: no Fire, no message, reminders continuing from the stale count.
+    # Each step below is one half of the fix: removal records the off (and dismisses the
+    # collapse_and_dismiss notification); re-creation FIRES like a new alert.
+    await setAndWait(hass, "sensor.g", '')
+    cfg = { 'alert2' : { 'alerts': [
+        { 'domain': 'test', 'name': '{{ genElem }}', 'generator_name': 'gr', 'generator': '{{ states("sensor.g") }}',
+          'condition': '{{ true }}', 'message': 'fired-{{ genElem }}',
+          'persistent_notifier_grouping': 'collapse_and_dismiss', 'reminder_frequency_mins': 60 },
+    ]}}
+    assert await async_setup_component(hass, "notify", {})
+    assert await async_setup_component(hass, "persistent_notification", {})
+    assert await async_setup_component(hass, DOMAIN, cfg)
+    await hass.async_start()
+    await hass.async_block_till_done()
+    assert service_calls.isEmpty()
+    gad = hass.data[DOMAIN]
+
+    output = {}
+    def fake_send(msg):
+        nonlocal output
+        output = msg
+    class FakeConn(object):
+        pass
+    fake_conn = FakeConn()
+    fake_conn.send_message = fake_send
+    def getPersistentNotes():
+        nonlocal output
+        output = {}
+        pn.websocket_get_notifications(hass, fake_conn, { 'id': 'foo' })
+        assert output['success'] == True
+        return output['result']
+
+    # 1. The id appears: a real Fire, into the drawer.
+    await setAndWait(hass, "sensor.g", 'x1')
+    await hass.async_block_till_done()
+    service_calls.popNotifyEmpty('persistent_notification', 'test_x1: fired-x1')
+    assert len(getPersistentNotes()) == 1
+    ent1 = gad.alerts['test']['x1']
+    firstOn = ent1.last_on_time
+    assert firstOn is not None and ent1.last_off_time is None
+    assert hass.states.get('alert2.test_x1').state == 'on'
+
+    # 2. The id leaves: entity destroyed, SILENTLY (no done message) — but the off is recorded
+    #    in the restore store, and the drawer entry is dismissed.
+    await setAndWait(hass, "sensor.g", '')
+    await hass.async_block_till_done()
+    assert service_calls.isEmpty()
+    assert 'test' not in gad.alerts or 'x1' not in gad.alerts['test']
+    assert hass.states.get('alert2.test_x1') is None
+    assert len(getPersistentNotes()) == 0
+    stored = restore_state.async_get(hass).last_states['alert2.test_x1'].state
+    assert stored.state == 'off'
+    assert stored.attributes['last_off_time'] is not None
+
+    # 3. The same id returns: it must FIRE again — message rendered, on-time fresh, count reset.
+    await asyncio.sleep(0.1)
+    await setAndWait(hass, "sensor.g", 'x1')
+    await hass.async_block_till_done()
+    service_calls.popNotifyEmpty('persistent_notification', 'test_x1: fired-x1')
+    ent2 = gad.alerts['test']['x1']
+    assert ent2 is not ent1
+    assert hass.states.get('alert2.test_x1').state == 'on'
+    assert ent2.last_on_time > firstOn
+    assert ent2.last_off_time is not None and ent2.last_on_time > ent2.last_off_time
+    assert ent2.reminders_since_fire == 0
+    assert len(getPersistentNotes()) == 1
