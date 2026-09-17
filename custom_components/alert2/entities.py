@@ -939,6 +939,13 @@ class AlertGenerator(AlertCommon, SensorEntity):
                         # to update our internal accounting of alerts.
                         pass 
                     _LOGGER.info(f'Lifecycle generator {self.name} removing alert {ent.entity_id}')
+                    # An id leaving the list is the only "off" a generated condition alert ever
+                    # gets. Record it before the entity is destroyed, or the restore store keeps
+                    # the entity 'on' and a later re-creation of the same id restores as
+                    # already-on: no Fire, message never rendered, reminders continue from the
+                    # stale count. See ConditionAlert.turnOffForRemoval.
+                    if isinstance(ent, ConditionAlert):
+                        ent.turnOffForRemoval()
                     #await ent.async_remove() # I think this is the complement of async_add_entities
                     await self.alertData.undeclareAlert(ent.alDomain, ent.alName, removeFromRegistry=True) # destroys ent
                     del self.idEntityMap[aId]
@@ -2349,6 +2356,35 @@ class ConditionAlert(AlertBase):
                 self.hass.bus.async_fire(EVENT_ALERT2_OFF, { 'entity_id': self.entity_id,
                                                              'domain': self.alDomain,
                                                              'name': self.alName })
+
+    def turnOffForRemoval(self):
+        """Take the off-transition SILENTLY, for a generated alert whose id has left its
+        generator's list and is about to be destroyed.
+
+        Without this the entity is removed while 'on': last_off_time stays None, the restore store
+        keeps that state (7 days), and because generated ids are stable (e.g. a hash of an alert's
+        label set) the next occurrence re-creates the same entity_id and restores it already-on —
+        update_state_internal2(True) sees no change, so there is no Fire, `message` is never
+        rendered, last_fired_* stay stale, reminders_since_fire keeps counting, and the first
+        notification the user sees is a reminder reading "on for <days>".
+
+        Silent on purpose: leaving the list has never announced anything (no done_message), and
+        that is preserved. What this does is the bookkeeping the StopFiring branch would have done
+        — last_off_time, the state write (so the restore store sees 'off'), the off event, and the
+        collapse_and_dismiss dismissal of the persistent notification.
+        """
+        if self.state != "on":
+            return
+        now = dt.now()
+        self.last_off_time = now
+        self.async_write_ha_state()
+        self.hass.bus.async_fire(EVENT_ALERT2_OFF, { 'entity_id': self.entity_id,
+                                                     'domain': self.alDomain,
+                                                     'name': self.alName })
+        if self._used_persistent_notifier and self._persistent_notifier_grouping == PersistantNotificationHelper.CollapseAndDismiss:
+            async def foo():
+                await self.hass.services.async_call('persistent_notification', 'dismiss', { 'notification_id': PersistantNotificationHelper.genNotificationId(self)})
+            create_task(self.hass, DOMAIN, foo())
 
     # want invariant to be that it is ok to invoke notify_timer_cb a tiny bit early.
     def notify_timer_cb(self, now):
